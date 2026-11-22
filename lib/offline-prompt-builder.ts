@@ -31,18 +31,20 @@ export function buildOfflinePromptHistory(
     session: ChatSession,
     turns: ChatOfflineTurn[],
     pendingUserContent: string,
+    pendingImageRef?: string,
 ): ChatMessage[] {
     const history: ChatMessage[] = [];
     for (const turn of turns) {
         const assistantAt = turn.createdAt;
         const userAtMs = new Date(turn.createdAt).getTime() - 1;
         const userAt = Number.isFinite(userAtMs) ? new Date(userAtMs).toISOString() : turn.createdAt;
-        if (turn.userContent.trim()) {
+        if (turn.userContent.trim() || turn.userImageRef) {
             history.push({
                 id: `${turn.id}_user`,
                 sessionId: session.id,
                 role: "user",
                 content: turn.userContent,
+                ...(turn.userImageRef ? { mediaType: "image" as const, mediaUrl: turn.userImageRef } : {}),
                 status: "sent",
                 createdAt: userAt,
             });
@@ -57,12 +59,13 @@ export function buildOfflinePromptHistory(
             ...(session.isGroup ? { senderName: session.groupName || "群聊线下" } : {}),
         });
     }
-    if (pendingUserContent.trim()) {
+    if (pendingUserContent.trim() || pendingImageRef) {
         history.push({
             id: `offline_pending_${Date.now()}`,
             sessionId: session.id,
             role: "user",
             content: pendingUserContent.trim(),
+            ...(pendingImageRef ? { mediaType: "image" as const, mediaUrl: pendingImageRef } : {}),
             status: "sent",
             createdAt: new Date().toISOString(),
         });

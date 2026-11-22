@@ -6,7 +6,7 @@ import { setOnlineChatForegroundLease } from "@/lib/life/life-scheduler-coordina
 import { syncLifeScheduleSnapshot } from "@/lib/life/life-schedule-cloud";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { storeMediaBase64 } from "@/lib/media-cache-storage";
+import { loadMediaObjectUrl, storeMediaBase64 } from "@/lib/media-cache-storage";
 import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatUserAvatar, resolveSessionCharacterId } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
@@ -1122,6 +1122,22 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     );
 }));
 
+function OfflineTurnPhoto({ mediaRef }: { mediaRef: string }) {
+    const [url, setUrl] = useState<string | null>(null);
+    useEffect(() => {
+        let disposed = false;
+        let objectUrl: string | null = null;
+        setUrl(null);
+        void loadMediaObjectUrl(mediaRef).then(value => {
+            if (disposed) { if (value) URL.revokeObjectURL(value); return; }
+            objectUrl = value;
+            setUrl(value);
+        }).catch(() => {});
+        return () => { disposed = true; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    }, [mediaRef]);
+    return url ? <img src={url} alt="线下消息附图" style={{ maxWidth: "100%", maxHeight: 360, objectFit: "contain", borderRadius: 8 }} /> : <small>线下照片（若未显示，可能仍在加载或本地文件已丢失）</small>;
+}
+
 const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     isOfflineGenerating: boolean;
     isSpectator: boolean;
@@ -1130,10 +1146,9 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     onToggleOfflineMode: () => void;
     onCloseEmojiPanel: () => void;
     onToggleEmojiPanel: () => void;
-    onSendText: (text: string) => boolean;
+    onSendText: (text: string, imageRef?: string, restorePhoto?: () => void) => boolean;
     onStopGeneration: () => void;
-    onSendPhoto?: (imageDataUrl: string) => void;
-    /** 提示条由聊天室提供：拍照失败/取消时要让用户看见原因，不能静默 */
+    /** 图片读取或保存失败时向用户提示。 */
     onNotify?: (message: string) => void;
 }>(function OfflineTextInputBar({
     isOfflineGenerating,
@@ -1145,13 +1160,44 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     onToggleEmojiPanel,
     onSendText,
     onStopGeneration,
-    onSendPhoto,
     onNotify,
 }, ref) {
     const [inputText, setInputText] = useState("");
     const inputTextRef = useRef("");
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const offlineCameraInputRef = useRef<HTMLInputElement | null>(null);
+    const offlineGalleryInputRef = useRef<HTMLInputElement | null>(null);
+    const [imageRef, setImageRef] = useState<string>();
+    const [readingPhoto, setReadingPhoto] = useState(false);
+    const readPhoto = async (file: File | undefined) => {
+        if (!file) return;
+        if (file.size < 48 || file.size > 20 * 1024 * 1024 || !/^image\/(jpeg|png|webp|gif)$/i.test(file.type)) {
+            onNotify?.("请选择不超过 20 MB 的 JPG、PNG、WebP 或 GIF 图片");
+            return;
+        }
+        setReadingPhoto(true);
+        try {
+            const bitmap = await createImageBitmap(file);
+            try {
+                const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+                const canvas = document.createElement("canvas");
+                canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+                canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+                const context = canvas.getContext("2d");
+                if (!context) throw new Error("无法处理图片");
+                context.fillStyle = "#fff";
+                context.fillRect(0, 0, canvas.width, canvas.height);
+                context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL("image/jpeg", 0.86);
+                const payload = dataUrl.split(",")[1];
+                if (!payload) throw new Error("没有读取到图片内容");
+                const stored = await storeMediaBase64(payload, "image/jpeg");
+                setImageRef(stored.ref);
+            } finally { bitmap.close(); }
+        } catch (error) {
+            onNotify?.(`图片读取或保存失败：${error instanceof Error ? error.message : String(error)}`);
+        } finally { setReadingPhoto(false); }
+    };
 
     const resetTextareaHeight = () => {
         if (textareaRef.current) textareaRef.current.style.height = "auto";
@@ -1199,8 +1245,10 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
             onStopGeneration();
             return;
         }
-        if (!trimmed && !isSpectator) return;
-        if (!onSendText(trimmed)) return;
+        if (readingPhoto || (isOfflineGenerating && imageRef)) return;
+        if (!trimmed && !imageRef && !isSpectator) return;
+        if (!onSendText(trimmed, imageRef, imageRef ? () => setImageRef(current => current ?? imageRef) : undefined)) return;
+        setImageRef(undefined);
         inputTextRef.current = "";
         setInputText("");
         resetTextareaHeight();
@@ -1208,6 +1256,13 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
 
     return (
         <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
+            {imageRef && (
+                <div className="flex items-center gap-2 px-2 py-1" aria-label="待发送图片">
+                    <div style={{ width: 64, maxHeight: 64, overflow: "hidden" }}><OfflineTurnPhoto mediaRef={imageRef} /></div>
+                    <small>可附一句问题，点发送后图片会交给当前模型。</small>
+                    <button type="button" className="ui-bare-btn" onClick={() => setImageRef(undefined)}>移除</button>
+                </div>
+            )}
             <textarea
                 ref={textareaRef}
                 rows={1}
@@ -1252,51 +1307,25 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                         <path d="M8 13h5" />
                     </svg>
                 </button>
-                {onSendPhoto && (
-                    <>
-                        <input
-                            ref={offlineCameraInputRef}
-                            type="file"
-                            accept="image/*"
-                            capture="environment"
-                            className="hidden"
-                            onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                // 清空 value 让同一张照片可以再次选择；否则第二次点拍照不触发 change
-                                e.target.value = "";
-                                if (!file) {
-                                    // 壳侧回传空数组时也会走到这里：明确提示，不再静默
-                                    onNotify?.("没有拿到照片，请重拍一次");
-                                    return;
-                                }
-                                const reader = new FileReader();
-                                reader.onload = () => {
-                                    if (typeof reader.result === "string" && reader.result.length > 64) {
-                                        onSendPhoto(reader.result);
-                                    } else {
-                                        onNotify?.("照片内容为空，请重拍一次");
-                                    }
-                                };
-                                reader.onerror = () => onNotify?.("读取照片失败，请重试");
-                                reader.readAsDataURL(file);
-                            }}
-                        />
-                        <button
-                            type="button"
-                            onClick={() => offlineCameraInputRef.current?.click()}
-                            disabled={isSpectator || isOfflineGenerating}
-                            className="ui-bare-btn text-[var(--c-text)]"
-                            style={isSpectator ? { opacity: 0.35 } : undefined}
-                            aria-label="拍照发送"
-                            title="拍照发送"
-                        >
-                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                                <circle cx="12" cy="13" r="4" />
-                            </svg>
-                        </button>
-                    </>
-                )}
+                <input ref={offlineCameraInputRef} type="file" accept="image/*" capture="environment" hidden onChange={e => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = "";
+                    if (file) void readPhoto(file);
+                    else onNotify?.("没有拿到照片，可重拍或从相册选择");
+                }} />
+                <input ref={offlineGalleryInputRef} type="file" accept="image/*" hidden onChange={e => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = "";
+                    if (file) void readPhoto(file);
+                }} />
+                <button type="button" className="ui-bare-btn text-[var(--c-text)]" aria-label="线下拍照" title="线下拍照"
+                    disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineCameraInputRef.current?.click()}>
+                    拍照
+                </button>
+                <button type="button" className="ui-bare-btn text-[var(--c-text)]" aria-label="从相册选图" title="从相册选图"
+                    disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineGalleryInputRef.current?.click()}>
+                    相册
+                </button>
                 <button
                     onClick={onToggleEmojiPanel}
                     disabled={isSpectator}
@@ -1312,7 +1341,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     onClick={() => { if (isOfflineGenerating) onStopGeneration(); else handleSubmit(); }}
                     onPointerDown={(e) => e.preventDefault()}
                     tabIndex={-1}
-                    disabled={!isOfflineGenerating && !isSpectator && !inputText.trim()}
+                    disabled={!isOfflineGenerating && (readingPhoto || (!isSpectator && !inputText.trim() && !imageRef))}
                     className="ui-bare-btn text-[var(--c-text)]"
                     aria-label={isOfflineGenerating ? "停止线下生成" : "发送"}
                     title={isOfflineGenerating ? "停止线下生成" : "发送"}
@@ -3843,7 +3872,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         return true;
     };
 
-    const sendCameraPhoto = async (dataUrl: string, fromOffline: boolean): Promise<void> => {
+    const sendCameraPhoto = async (dataUrl: string): Promise<void> => {
         try {
             if (isGenerating || isOfflineGenerating) { showChatToast("请先等待当前回复结束"); return; }
             if (!ensureGroupSpeakPermission()) return;
@@ -3854,12 +3883,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             // 不拦的话会存进一张空白图，用户只觉得「点了没反应」，找不到原因。
             if (payload.length < 64) throw new Error("没有拿到照片内容，请重拍一次");
             const stored = await storeMediaBase64(payload, match[1]);
-            if (!sendRichMessage("image", {}, "", stored.ref)) return;
-            if (fromOffline) {
-                setOfflineMode(false);
-                kvSet(CHAT_OFFLINE_MODE_PREFIX + session.id, "0");
-                showChatToast("照片已发送到线上聊天；线下剧情记录暂不支持图片");
-            }
+            sendRichMessage("image", {}, "", stored.ref);
         } catch (error) {
             showChatToast("拍照发送失败：" + (error instanceof Error ? error.message : String(error)));
         }
@@ -4628,8 +4652,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
 
     const formatOfflineTurnXml = useCallback((turn: ChatOfflineTurn): string => formatOfflineTurnXmlShared(turn), []);
 
-    const buildOfflinePromptHistory = (turns: ChatOfflineTurn[], pendingUserContent: string): ChatMessage[] =>
-        buildOfflinePromptHistoryShared(session, turns, pendingUserContent);
+    const buildOfflinePromptHistory = (turns: ChatOfflineTurn[], pendingUserContent: string, imageRef?: string): ChatMessage[] =>
+        buildOfflinePromptHistoryShared(session, turns, pendingUserContent, imageRef);
     const getOfflineCopyText = (turn: ChatOfflineTurn, role: OfflineActionTarget["role"]): string => {
         if (role === "user") return turn.userContent;
         return formatOfflineTurnXml(turn);
@@ -4749,7 +4773,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         setTheaterMode(false);
     };
 
-    const handleOfflineSend = (inputText: string): boolean => {
+    const handleOfflineSend = (inputText: string, imageRef?: string, restorePhoto?: () => void): boolean => {
+        if (imageRef && (isGenerating || isOfflineGenerating || !ensureGroupSpeakPermission())) return false;
         const currentText = inputText.trim();
         if (isOfflineGenerating) {
             if (!currentText) return false;
@@ -4763,7 +4788,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             offlineStreamAccumRef.current = "";
             setOfflineStreamPreview(null);
         }
-        if (!currentText && !(session.isGroup && session.isSpectator)) return false;
+        if (!currentText && !imageRef && !(session.isGroup && session.isSpectator)) return false;
 
         cancelFollowUp(session.id);
         setShowPlusMenu(false);
@@ -4781,7 +4806,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
 
         void (async () => {
             try {
-                const history = buildOfflinePromptHistory(offlineTurns, currentText);
+                const history = buildOfflinePromptHistory(offlineTurns, currentText, imageRef);
                 const onOfflineDelta = (delta: string) => {
                     if (!isCurrentOfflineRun()) return;
                     offlineStreamAccumRef.current += delta;
@@ -4814,6 +4839,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 const saved = appendChatOfflineTurn({
                     sessionId: session.id,
                     userContent: currentText,
+                    userImageRef: imageRef,
                     assistantContent,
                     summary: result.summary.trim(),
                     summaryTag: result.summaryTag,
@@ -4825,7 +4851,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 setOfflineTurns(prev => [...prev, saved]);
             } catch (error: unknown) {
                 if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-                offlineTextInputRef.current?.setText(currentText);
+                offlineTextInputRef.current?.restoreIfEmpty(currentText);
+                restorePhoto?.();
                 showChatToast(`线下生成失败: ${error instanceof Error ? error.message : String(error)}`, 3000);
             } finally {
                 if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
@@ -4908,7 +4935,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         const targetTurn = offlineTurns[idx];
         const baseTurns = offlineTurns.slice(0, idx);
         const retryInput = targetTurn.userContent.trim();
-        if (!retryInput) {
+        const retryImageRef = targetTurn.userImageRef;
+        if (!retryInput && !retryImageRef) {
             showChatToast("这一轮没有可重试的用户输入");
             return;
         }
@@ -4919,8 +4947,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         setShowEmojiPanel(false);
         setShowStickerPanel(false);
         setRichModal(null);
-        saveChatOfflineTurns(session.id, baseTurns);
-        setOfflineTurns(baseTurns);
+        // Keep the old branch intact until the replacement generation succeeds.
         setPendingOfflineUserText(retryInput);
         offlineGenerationInputRef.current = retryInput;
         setIsOfflineGenerating(true);
@@ -4931,7 +4958,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         const isCurrentOfflineRun = () => isOfflineGenerationRunActive(session.id, offlineRunId);
 
         try {
-            const history = buildOfflinePromptHistory(baseTurns, retryInput);
+            const history = buildOfflinePromptHistory(baseTurns, retryInput, retryImageRef);
             const onOfflineDelta = (delta: string) => {
                 if (!isCurrentOfflineRun()) return;
                 offlineStreamAccumRef.current += delta;
@@ -4961,9 +4988,11 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             const assistantContent = result.content.trim() || result.rawText.trim();
             if (!assistantContent) throw new Error("AI 没有返回线下正文");
             if (!result.summary.trim()) showChatToast(`未提取到 <${result.summaryTag}> 摘要`);
+            saveChatOfflineTurns(session.id, baseTurns);
             const saved = appendChatOfflineTurn({
                 sessionId: session.id,
                 userContent: retryInput,
+                userImageRef: retryImageRef,
                 assistantContent,
                 summary: result.summary.trim(),
                 summaryTag: result.summaryTag,
@@ -6339,7 +6368,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                             <Fragment key={turn.id}>
                             {showTime && <div className="chat-offline-time">{formatChatUiTime(turn.createdAt)}</div>}
                             <div className="chat-offline-turn">
-                                <div className="chat-offline-entry" data-role="user" style={offlineDisplay.userContent.trim() ? undefined : { display: "none" }}>
+                                <div className="chat-offline-entry" data-role="user" style={offlineDisplay.userContent.trim() || turn.userImageRef ? undefined : { display: "none" }}>
                                     {/* 头像占位：默认 display:none（见 chat.css），供自定义 CSS 显示 */}
                                     <div className="chat-offline-avatar" aria-hidden="true">
                                         {effectiveUserAvatar ? <img src={effectiveUserAvatar} alt="" /> : <User size={18} color="var(--c-text)" />}
@@ -6362,6 +6391,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                                         {...(activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "user" ? { "data-active": "" } : {})}
                                     >
                                         {activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "user" && renderOfflineContextMenu(turn, "user", offlineDisplay.userContent)}
+                                        {turn.userImageRef && <OfflineTurnPhoto mediaRef={turn.userImageRef} />}
                                         <BilingualTextBlock
                                             text={offlineDisplay.userContent}
                                             mode="markdown"
@@ -7142,7 +7172,6 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     onToggleEmojiPanel={() => { setShowEmojiPanel(!showEmojiPanel); setShowStickerPanel(false); setShowPlusMenu(false); }}
                     onSendText={handleOfflineSend}
                     onStopGeneration={clearOfflineGeneration}
-                    onSendPhoto={(dataUrl) => { void sendCameraPhoto(dataUrl, true); }}
                     onNotify={showChatToast}
                 />
             ) : (
@@ -7171,7 +7200,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
 	                onToggleTheaterMode={toggleTheaterMode}
 	                onCloseTheaterMode={closeTheaterMode}
 	                onOpenRichModal={(modal) => { setShowPlusMenu(false); setRichModal(modal); }}
-                onSendCameraPhoto={(dataUrl) => { void sendCameraPhoto(dataUrl, false); }}
+                onSendCameraPhoto={(dataUrl) => { void sendCameraPhoto(dataUrl); }}
                 onOpenCustomPlusAction={handleOpenCustomPlusAction}
                 onStartVideoCall={() => { cancelFollowUp(session.id); setShowPlusMenu(false); startCall({ sessionId: session.id, characterId: session.isGroup ? "" : (resolveSessionCharacterId(session) || ""), kind: "video", initiator: "user" }); }}
                 onStartVoiceCall={() => { cancelFollowUp(session.id); setShowPlusMenu(false); startCall({ sessionId: session.id, characterId: session.isGroup ? "" : (resolveSessionCharacterId(session) || ""), kind: "voice", initiator: "user" }); }}

@@ -22,6 +22,7 @@ import {
     applyVisionImagePromptLimit,
     resolveCompressedImageDataUrl,
     prepareVisionPromptImageMessage,
+    requireOfflineVisionAttachment,
     buildNativeChatTools,
     formatNativeChatToolResult,
     formatNativeLoaderToolResult,
@@ -1155,6 +1156,7 @@ export async function generateGroupOfflineChatCompletion(
             disableTools: true,
         },
     );
+    await requireOfflineVisionAttachment(history, llmMessages, config);
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
     const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
     const offlineTagEnabled = preset?.offline_thinking_enabled === true;

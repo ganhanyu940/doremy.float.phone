@@ -9,6 +9,7 @@ export type ChatOfflineTurn = {
     id: string;
     sessionId: string;
     userContent: string;
+    userImageRef?: string;
     assistantContent: string;
     summary: string;
     summaryTag: string;
@@ -54,6 +55,7 @@ function normalizeTurn(value: unknown): ChatOfflineTurn | null {
         id: item.id,
         sessionId: item.sessionId,
         userContent: item.userContent,
+        userImageRef: typeof item.userImageRef === "string" && item.userImageRef.startsWith("media-store://") ? item.userImageRef : undefined,
         assistantContent: item.assistantContent,
         summary: typeof item.summary === "string" ? item.summary : "",
         summaryTag: typeof item.summaryTag === "string" && item.summaryTag.trim() ? item.summaryTag.trim() : "summary",
@@ -94,6 +96,7 @@ export function clearChatOfflineTurns(sessionId: string): void {
 export function appendChatOfflineTurn(input: {
     sessionId: string;
     userContent: string;
+    userImageRef?: string;
     assistantContent: string;
     summary: string;
     summaryTag: string;
@@ -106,6 +109,7 @@ export function appendChatOfflineTurn(input: {
         id: createTurnId(),
         sessionId: input.sessionId,
         userContent: input.userContent,
+        userImageRef: input.userImageRef,
         assistantContent: input.assistantContent,
         summary: input.summary,
         summaryTag: input.summaryTag.trim() || "summary",

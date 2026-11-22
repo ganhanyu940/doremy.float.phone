@@ -2197,6 +2197,19 @@ export type ChatCompletionCallbacks = {
     }) => void;
 };
 
+export async function requireOfflineVisionAttachment(history: ChatMessage[], messages: LLMMessage[], config: ApiConfig): Promise<void> {
+    const pending = history[history.length - 1];
+    if (!pending?.id.startsWith("offline_pending_") || pending.mediaType !== "image" || !pending.mediaUrl) return;
+    if (!config.enableImageRecognition) {
+        throw new ChatEngineError("当前聊天 API 没有开启图片识别，请启用图片识别并使用支持看图的模型");
+    }
+    const expected = await resolveVisionImageRefForApi(pending.mediaUrl);
+    if (!("url" in expected) || !expected.url.startsWith("data:image/") || !messages.some(message => message.role === "user" && Array.isArray(message.content)
+        && message.content.some(part => part.type === "image_url" && part.image_url.url === expected.url))) {
+        throw new ChatEngineError("这次请求没有带上图片，请检查图片是否仍可读取，以及聊天的识图张数上限和预设中的聊天历史设置");
+    }
+}
+
 export type OfflineChatCompletionResult = ParsedOfflineResponse & {
     model: string;
     presetName: string;
@@ -2221,6 +2234,7 @@ export async function generateOfflineChatCompletion(
             includeDirectChatEntries: options?.includeDirectChatEntries,
         },
     );
+    await requireOfflineVisionAttachment(history, llmMessages, config);
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
     const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
     const offlineTagEnabled = preset?.offline_thinking_enabled === true;
