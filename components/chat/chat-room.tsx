@@ -1256,6 +1256,19 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
 
     return (
         <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
+            <div className="flex flex-wrap items-center gap-2 px-2 py-1" data-ui="offline-photo-actions" aria-label="线下图片操作">
+                <button type="button" className="ui-btn ui-btn-outline inline-flex items-center gap-1" aria-label="线下拍照"
+                    style={{ minHeight: 40, minWidth: 72 }} disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineCameraInputRef.current?.click()}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M3 6h4l2-3h6l2 3h4v14H3z"/><circle cx="12" cy="13" r="4"/></svg>
+                    <span>拍照</span>
+                </button>
+                <button type="button" className="ui-btn ui-btn-outline inline-flex items-center gap-1" aria-label="从相册选图"
+                    style={{ minHeight: 40, minWidth: 72 }} disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineGalleryInputRef.current?.click()}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-6 5 6"/></svg>
+                    <span>相册</span>
+                </button>
+                {readingPhoto && <small role="status">正在读取图片…</small>}
+            </div>
             {imageRef && (
                 <div className="flex items-center gap-2 px-2 py-1" aria-label="待发送图片">
                     <div style={{ width: 64, maxHeight: 64, overflow: "hidden" }}><OfflineTurnPhoto mediaRef={imageRef} /></div>
@@ -1318,14 +1331,6 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     e.currentTarget.value = "";
                     if (file) void readPhoto(file);
                 }} />
-                <button type="button" className="ui-bare-btn text-[var(--c-text)]" aria-label="线下拍照" title="线下拍照"
-                    disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineCameraInputRef.current?.click()}>
-                    拍照
-                </button>
-                <button type="button" className="ui-bare-btn text-[var(--c-text)]" aria-label="从相册选图" title="从相册选图"
-                    disabled={isSpectator || isOfflineGenerating || readingPhoto} onClick={() => offlineGalleryInputRef.current?.click()}>
-                    相册
-                </button>
                 <button
                     onClick={onToggleEmojiPanel}
                     disabled={isSpectator}
