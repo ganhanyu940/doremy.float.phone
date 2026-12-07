@@ -4835,8 +4835,14 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     });
                 };
                 const result = session.isGroup
-                    ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta })
-                    : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta });
+                    ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta, offlineTools: true,
+                        onToolNotice: notice => { if (isCurrentOfflineRun()) showChatToast(notice, 2200); },
+                        onToolRound: () => { if (isCurrentOfflineRun()) { offlineStreamAccumRef.current = ""; setOfflineStreamPreview(null); } },
+                        onToolExecution: (results, _historyContent, meta) => { if (isCurrentOfflineRun()) handleToolExecution(results, { signal: offlineRun.controller.signal }, meta?.toolExecutionId); }, })
+                    : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta, offlineTools: true,
+                        onToolNotice: notice => { if (isCurrentOfflineRun()) showChatToast(notice, 2200); },
+                        onToolRound: () => { if (isCurrentOfflineRun()) { offlineStreamAccumRef.current = ""; setOfflineStreamPreview(null); } },
+                        onToolExecution: (results, _historyContent, meta) => { if (isCurrentOfflineRun()) handleToolExecution(results, { signal: offlineRun.controller.signal }, meta?.toolExecutionId); }, });
                 if (!isCurrentOfflineRun()) return;
                 const assistantContent = result.content.trim() || result.rawText.trim();
                 if (!assistantContent) throw new Error("AI 没有返回线下正文");
@@ -4987,8 +4993,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 });
             };
             const result = session.isGroup
-                ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta })
-                : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta });
+                ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta, offlineTools: true })
+                : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta, offlineTools: true });
             if (!isCurrentOfflineRun()) return;
             const assistantContent = result.content.trim() || result.rawText.trim();
             if (!assistantContent) throw new Error("AI 没有返回线下正文");

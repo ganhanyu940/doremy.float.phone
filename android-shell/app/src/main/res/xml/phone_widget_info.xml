@@ -6,11 +6,12 @@
   填更小也会被抬到 30 分钟。它只是「小手机完全关闭」时的兜底——
   网页侧内容一变会主动 push（widgetUpdate → updateAll），那条路没有频率限制。
 
-  minWidth/minHeight：按 4×2 格申请（每格约 70dp）。用户在设置页配的尺寸
-  可以超出这个框，超出的部分会被系统裁掉（不做拉伸，避免变形）。
+  Android 12 及以上按 2×2 格申请；旧版桌面根据 dp 尺寸换算占位。
 -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="250dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="2"
+    android:minWidth="110dp"
     android:minHeight="110dp"
     android:updatePeriodMillis="1800000"
     android:initialLayout="@layout/phone_widget"

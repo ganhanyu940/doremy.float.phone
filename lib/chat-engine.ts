@@ -427,6 +427,8 @@ type ChatPromptBuildOptions = {
     worldBookActivationContext?: string;
     activateAllWorldBooks?: boolean;
     toolsAllowed?: boolean;
+    /** 仅前台线下聊天室（以及它的提示词预览）显式开启。 */
+    offlineTools?: boolean;
     forceEnableTools?: boolean;
     /** 只随本次请求送出的系统提示：不落库、不进历史、下一轮读不到。
      *  定时查岗这类「一次性事件」用它告诉角色此刻该怎么回应。 */
@@ -1936,11 +1938,14 @@ export async function buildChatPromptMessages(
     const memConfig = loadMemoryConfig();
     const isOfflineMode = options?.appTags?.includes("offline") === true;
     const effectiveAppTags = mergeAppTags(options?.appTags, promptProfile?.appTags, resolvedAppId);
-    const toolsAllowed = options?.toolsAllowed !== false && !isOfflineMode;
+    const offlineTools = isOfflineMode && options?.offlineTools === true && resolvedAppId === "chat";
+    const toolsAllowed = options?.toolsAllowed !== false && (!isOfflineMode || offlineTools);
     const enabledTools = toolsAllowed ? getEnabledTools(resolvedAppId) : [];
     const hasLifeTools = enabledTools.some(tool => tool.source === "life");
+    // 线下沿用线上工具箱的预设开关，但不把线上正文格式混入线下提示词。
+    const toolPresetTags = offlineTools ? ["chat", "text"] : effectiveAppTags;
     const toolsEnabled = enabledTools.length > 0
-        && (options?.forceEnableTools === true || hasLifeTools || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
+        && (options?.forceEnableTools === true || hasLifeTools || presetIncludesToolsMacro(preset, resolvedAppId, toolPresetTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
     // 多图必须在 prepareShortTermContext 之前展开：后者的 unifiedRecentItems 下标
     // 指向传入的 history 数组；先展开才能保证下标和最终 promptHistory 一致。
@@ -2044,8 +2049,11 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    if (offlineTools && toolsEnabled) {
+        appendOfflineToolInstructions(llmMessages, toolsPrompt);
+    }
     // Tool-use policy: keep the model proactive for real app actions without forcing tools on ordinary conversation.
-    if (toolsEnabled) {
+    if (toolsEnabled && !offlineTools) {
         llmMessages.push({
             role: "system",
             content: [
@@ -2210,7 +2218,217 @@ export async function requireOfflineVisionAttachment(history: ChatMessage[], mes
     }
 }
 
+export type OfflineChatRunOptions = {
+    signal?: AbortSignal;
+    onStreamDelta?: (delta: string) => void;
+    onToolRound?: () => void;
+    onToolNotice?: ChatCompletionCallbacks["onToolNotice"];
+    onToolExecution?: ChatCompletionCallbacks["onToolExecution"];
+    offlineTools?: boolean;
+};
+
+export function appendOfflineToolInstructions(messages: LLMMessage[], textTools: string): void {
+    if (textTools && !messages.some(message => typeof message.content === "string" && message.content.includes("<available_actions>"))) {
+        messages.push({ role: "system", content: textTools });
+    }
+    messages.push({ role: "system", content: [
+        "线下剧情中的虚构动作只写入正文，不执行真实工具。只有用户明确要求查询真实数据或执行真实操作时才调用工具；涉及现实或高影响操作，必须遵守权限与确认流程。",
+        textTools ? "调用时只在独立一行输出动作指令，不要放进正文、摘要、思考标签或代码块。" : "调用时使用原生工具接口，不要把调用写进剧情。",
+        "没有工具需要调用时，或收到工具结果后，继续按原约定输出完整的线下正文和摘要。不要重复已经执行的动作；不要编造结果。",
+    ].join("\n") });
+}
+
+export function cleanOfflineToolText(text: string): string {
+    const parsed = parseToolCalls(text);
+    return stripMalformedTextToolDirectives(stripTextToolDirectives(parsed.cleanText));
+}
+
+/** 前台线下会话的工具轮次只留在本次请求里，最终回复仍按线下格式入库。 */
+export async function runOfflineToolCompletion(params: {
+    session: ChatSession;
+    llmMessages: LLMMessage[];
+    config: ApiConfig;
+    preset: PresetConfig | null;
+    regexes: RegexConfig[];
+    meta: { characterName: string; userName?: string };
+    appId: string;
+    appTags: string[];
+    enabledTools: EnabledTool[];
+    nativeBuildOptions: NativeChatToolBuildOptions;
+    resolveActor: (name?: string) => { characterId: string; actorName: string } | { error: string };
+    options?: OfflineChatRunOptions;
+}): Promise<{ rawOutput: string; reasoning: string; toolOnly: boolean }> {
+    const { session, config, preset, regexes, meta, appId, appTags, enabledTools, nativeBuildOptions, options } = params;
+    const signal = options?.signal;
+    const requestOptions = { appId, appTags, debugSessionId: session.id, signal };
+    const textMessages = [...params.llmMessages];
+    const native = enabledTools.length > 0 && Boolean(nativeToolProtocolForConfig(config));
+    const nativeMessages = native ? toLlmRequestMessages(textMessages) : [];
+    let expanded = native ? normalizeNativeExpandedToolSourceIds(
+        loadChatSessions().find(item => item.id === session.id)?.nativeExpandedToolSourceIds || session.nativeExpandedToolSourceIds,
+        enabledTools,
+    ) : [];
+    let bundle = native ? buildNativeChatTools(enabledTools, expanded, nativeBuildOptions) : undefined;
+    const streaming = isSessionStreamingEnabled(session, false) && Boolean(options?.onStreamDelta);
+    const maxRounds = enabledTools.length > 0 ? (session.isGroup ? 5 : getMaxToolRounds()) : 0;
+    const summaryTag = preset?.story_summary_tag?.trim() || "summary";
+    const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
+    const roundNotices: string[] = [];
+    const execute = async (call: ToolCall): Promise<ToolResult> => {
+        const actor = params.resolveActor(call.actor);
+        if ("error" in actor) return { name: call.name, success: false, error: actor.error };
+        const tool = findEnabledToolForSchema(call.name, appId, { characterName: actor.actorName, userName: meta.userName });
+        if (!tool) return { name: call.name, success: false, error: "该工具未启用或不适用于当前会话。" };
+        const [result] = await executeToolCalls([call], {
+            appId, sessionId: session.id, characterId: actor.characterId,
+            sourceEngine: session.isGroup ? "group_chat" : "chat", signal,
+        });
+        throwIfAborted(signal);
+        return { ...result, actorName: actor.actorName, actorCharacterId: actor.characterId };
+    };
+    const report = (results: ToolResult[]): void => {
+        throwIfAborted(signal);
+        if (!results.length) return;
+        const notice = results.map(result => result.userNotice || (result.success
+            ? `✓ ${result.name} 执行成功` : `✗ ${result.name}: ${result.error || "执行失败"}`)).join("；");
+        roundNotices.push(notice);
+        options?.onToolNotice?.(notice);
+        options?.onToolExecution?.(results, undefined, { toolExecutionId: createToolExecutionId() });
+    };
+    const appendImages = async (results: ToolResult[], append: (content: LLMContentPart[]) => void): Promise<void> => {
+        if (!config.enableImageRecognition) return;
+        for (const result of results) {
+            for (const att of result.mediaAttachments || []) {
+                throwIfAborted(signal);
+                if (att.type !== "image" || !att.url) continue;
+                try {
+                    const dataUrl = await resolveCompressedImageDataUrl(att.url);
+                    if (dataUrl?.startsWith("data:image/")) append([
+                        { type: "text", text: "系统记录：这是工具返回的图片。" },
+                        { type: "image_url", image_url: { url: dataUrl, detail: "low" } },
+                    ]);
+                } catch { /* 不因图片加载失败丢弃文字结果。 */ }
+            }
+        }
+        throwIfAborted(signal);
+    };
+    const stop = (rawOutput: string, reasoning: string) => {
+        const parsed = parseOfflineResponse(rawOutput, summaryTag);
+        return { rawOutput: parsed.content ? rawOutput : "", reasoning, toolOnly: !parsed.content };
+    };
+    for (let round = 0; round <= maxRounds; round++) {
+        throwIfAborted(signal);
+        const toolsRemaining = round < maxRounds;
+        if (!toolsRemaining && maxRounds > 0) {
+            const finish: LLMMessage = { role: "user", content: "本轮工具调用已结束。请基于上面的实际结果输出完整的线下正文与摘要，不要再调用工具。" };
+            if (bundle) nativeMessages.push({ role: "user", content: finish.content });
+            else textMessages.push(finish);
+        }
+        if (bundle) {
+            const definitions = toolsRemaining ? bundle.definitions : [];
+            const result = streaming
+                ? await sendLLMToolStreamRequest(config, preset, nativeMessages, definitions, regexes, meta, requestOptions, { onDelta: options?.onStreamDelta })
+                : await sendLLMToolRequest(config, preset, nativeMessages, definitions, regexes, meta, requestOptions);
+            throwIfAborted(signal);
+            const rawOutput = cleanOfflineToolText(stripPresetTexts(result.content, preset));
+            if (result.truncatedToolCalls?.length) options?.onToolNotice?.("部分工具参数不完整，未执行对应调用。");
+            if (!toolsRemaining || !result.toolCalls.length) {
+                if (!parseOfflineResponse(rawOutput, summaryTag).content && roundNotices.length) return stop(rawOutput, result.reasoning || "");
+                return { rawOutput, reasoning: result.reasoning || "", toolOnly: false };
+            }
+            options?.onToolRound?.();
+            nativeMessages.push({ role: "assistant", content: rawOutput, toolCalls: result.toolCalls,
+                reasoning: result.reasoning, openRouterReasoningDetails: result.openRouterReasoningDetails });
+            const results: ToolResult[] = [];
+            let expandedChanged = false;
+            let continueConversation = false;
+            for (const call of result.toolCalls) {
+                throwIfAborted(signal);
+                const actorName = session.isGroup && typeof call.args.actorName === "string" ? call.args.actorName : undefined;
+                const actor = params.resolveActor(actorName);
+                const loader = bundle.loaderMap.get(call.name);
+                let content: string;
+                if (loader && !("error" in actor)) {
+                    expanded = touchNativeExpandedToolSource(expanded, loader.sourceKey);
+                    expandedChanged = true;
+                    continueConversation = true;
+                    content = formatNativeLoaderToolResult(loader.label);
+                } else {
+                    const name = bundle.nameMap.get(call.name) ?? call.name;
+                    const args = session.isGroup ? call.args.args : call.args;
+                    const outcome: ToolResult = "error" in actor ? { name, success: false, error: actor.error }
+                        : !bundle.realToolSourceMap.has(call.name) ? { name, success: false, error: "本轮未提供该工具。" }
+                        : await execute({ name, actor: actorName, args: args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {} });
+                    results.push(outcome);
+                    continueConversation ||= outcome.continueConversation !== false;
+                    content = formatNativeChatToolResult(outcome);
+                }
+                nativeMessages.push({ role: "tool", toolCallId: call.id, name: call.name, content });
+            }
+            if (expandedChanged) {
+                expanded = normalizeNativeExpandedToolSourceIds(expanded, enabledTools);
+                persistNativeExpandedToolSourceIds(session.id, expanded);
+                bundle = buildNativeChatTools(enabledTools, expanded, nativeBuildOptions);
+            }
+            report(results);
+            if (!continueConversation) return stop(rawOutput, result.reasoning || "");
+            await appendImages(results, content => nativeMessages.push({ role: "user", content }));
+            continue;
+        }
+        let reasoning = "";
+        const output = streaming
+            ? (await sendLLMStreamRequest(config, preset, textMessages, regexes, meta, requestOptions, {
+                onDelta: options?.onStreamDelta, onReasoningDelta: delta => { reasoning += delta; },
+            })).content
+            : await sendLLMRequest(config, preset, textMessages, regexes, meta, { ...requestOptions, onReasoning: text => { reasoning = text; } });
+        throwIfAborted(signal);
+        const filtered = stripPresetTexts(output, preset);
+        if (!enabledTools.length) return { rawOutput: filtered, reasoning, toolOnly: false };
+        const rawOutput = cleanOfflineToolText(filtered);
+        if (!toolsRemaining) return rawOutput ? { rawOutput, reasoning, toolOnly: false } : stop(rawOutput, reasoning);
+        // 不把角色思考、摘要、正文里的演绎或代码示例当成真实操作。
+        let toolText = filtered.replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:^[ \t]*(?:```|~~~)[ \t]*$|$(?![\s\S]))/gm, "");
+        for (const tag of new Set(["content", "summary", summaryTag, "thinking", "thought", "think", thinkingTag])) {
+            toolText = stripOnlineThinkingTag(toolText, tag);
+        }
+        const directiveText = toolText.split(/\r?\n/).filter(line => {
+            const trimmed = line.trim();
+            return trimmed.startsWith("[") && trimmed.endsWith("]") && extractTextToolDirectiveText(trimmed) === trimmed;
+        }).join("\n");
+        const fetches = parseToolFetches(directiveText);
+        const calls = parseToolCalls(directiveText).toolCalls;
+        if (!fetches.length && !calls.length) return { rawOutput, reasoning, toolOnly: false };
+        options?.onToolRound?.();
+        const context: LLMMessage[] = [{ role: "assistant", content: directiveText, _debugMeta: { _fromHistory: true } }];
+        if (fetches.length) {
+            for (const fetch of fetches) {
+                const actor = params.resolveActor(fetch.actor);
+                const macroContext = { characterName: "error" in actor ? meta.characterName : actor.actorName, userName: meta.userName };
+                const tool = "error" in actor ? undefined : findEnabledToolForSchema(fetch.name, appId, macroContext);
+                context.push({ role: "user", content: tool ? formatToolSchema(tool, macroContext)
+                    : `工具说明查询失败：${"error" in actor ? actor.error : `「${fetch.name}」未启用。`}`,
+                _debugMeta: { _fromHistory: true } });
+            }
+        } else {
+            const results: ToolResult[] = [];
+            for (const call of calls) results.push(await execute(call));
+            report(results);
+            const continuing = results.filter(result => result.continueConversation !== false);
+            if (!continuing.length) return stop(rawOutput, reasoning);
+            context.push({ role: "user", content: formatToolResults(continuing), _debugMeta: { _fromHistory: true } });
+            await appendImages(continuing, content => context.push({ role: "user", content, _debugMeta: { _fromHistory: true } }));
+        }
+        let insertion = textMessages.length;
+        for (let i = textMessages.length - 1; i >= 0; i--) {
+            if (textMessages[i]._debugMeta?._fromHistory) { insertion = i + 1; break; }
+        }
+        textMessages.splice(insertion, 0, ...context);
+    }
+    throw new ChatEngineError("线下工具循环未能生成回复。");
+}
+
 export type OfflineChatCompletionResult = ParsedOfflineResponse & {
+    toolOnly?: boolean;
     model: string;
     presetName: string;
     /** 模型思维链（reasoning）内容，供线下记录展示 */
@@ -2220,11 +2438,11 @@ export type OfflineChatCompletionResult = ParsedOfflineResponse & {
 export async function generateOfflineChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
-    options?: { signal?: AbortSignal; onStreamDelta?: (delta: string) => void; includeDirectChatEntries?: boolean; appId?: string; appTags?: string[] },
+    options?: OfflineChatRunOptions & { includeDirectChatEntries?: boolean; appId?: string; appTags?: string[] },
 ): Promise<OfflineChatCompletionResult> {
     const appId = options?.appId ?? "chat";
     const appTags = options?.appTags ?? ["chat", "offline"];
-    const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(
         session,
         history,
         {
@@ -2232,40 +2450,23 @@ export async function generateOfflineChatCompletion(
             appTags,
             excludeOfflineSessionId: session.id,
             includeDirectChatEntries: options?.includeDirectChatEntries,
+            offlineTools: options?.offlineTools,
         },
     );
     await requireOfflineVisionAttachment(history, llmMessages, config);
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
     const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
     const offlineTagEnabled = preset?.offline_thinking_enabled === true;
-    let reasoning = "";
     const meta = { characterName: character.name, userName: userIdentity?.name };
-    const requestOptions = {
-        appId,
-        appTags,
-        debugSessionId: session.id,
-        signal: options?.signal,
-        onReasoning: (t: string) => { reasoning = t; },
-    };
-    let rawOutput: string;
-    if (isSessionStreamingEnabled(session, false) && options?.onStreamDelta) {
-        // 线下流式：正文边生成边通过 onStreamDelta 交给 UI 做实时预览；
-        // 摘要补提仍走整段请求（输出短，无需流式）。
-        const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
-            appId,
-            appTags,
-            debugSessionId: session.id,
-            signal: options?.signal,
-        }, {
-            onDelta: (text) => options.onStreamDelta?.(text),
-            onReasoningDelta: (t) => { reasoning += t; },
-        });
-        rawOutput = streamResult.content;
-    } else {
-        rawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, requestOptions);
-    }
-    // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入记录/提示词
-    rawOutput = stripPresetTexts(rawOutput, preset);
+    const requestOptions = { appId, appTags, debugSessionId: session.id, signal: options?.signal };
+    const toolTurn = await runOfflineToolCompletion({
+        session, llmMessages, config, preset, regexes, meta, appId, appTags, options,
+        enabledTools: options?.offlineTools && appId === "chat" && toolsEnabled ? getEnabledTools(appId) : [],
+        nativeBuildOptions: { characterName: character.name, userName: userIdentity?.name ?? "用户" },
+        resolveActor: () => ({ characterId: character.id, actorName: character.name }),
+    });
+    let { rawOutput, reasoning } = toolTurn;
+    throwIfAborted(options?.signal);
     // 执行并剥离线下模式的锁机与意图锁隐藏指令
     rawOutput = consumeOfflineLockDirectives(rawOutput, {
         characterId: character.id,
@@ -2306,7 +2507,7 @@ export async function generateOfflineChatCompletion(
         ];
         throwIfAborted(options?.signal);
         // 补提请求不带 onReasoning：避免用补提请求的思维链覆盖主请求已累积的完整思维链
-        const retryRaw = stripPresetTexts(await sendLLMRequest(config, preset, retryMessages, regexes, meta, { ...requestOptions, onReasoning: undefined }), preset);
+        const retryRaw = stripPresetTexts(await sendLLMRequest(config, preset, retryMessages, regexes, meta, requestOptions), preset);
         const retried = parseOfflineResponse(retryRaw, summaryTag);
         if (retried.summary.trim()) {
             parsed = { ...parsed, summary: retried.summary.trim() };
@@ -2324,6 +2525,7 @@ export async function generateOfflineChatCompletion(
         model: config.defaultModel,
         presetName: preset?.name || "默认预设",
         reasoning: reasoning || undefined,
+        toolOnly: toolTurn.toolOnly,
     };
 }
 
@@ -3175,7 +3377,7 @@ export async function previewPromptPayload(
     }
 
     // Use the SAME shared builder as generateChatCompletion
-    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, options);
+    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, options?.appTags?.includes("offline") ? { ...options, offlineTools: true } : options);
 
     const apiMessages = previewMessagesForApi(config, preset, llmMessages);
 
@@ -3236,7 +3438,8 @@ export async function previewPromptRequestSnapshot(
         effectiveHistory = annotated;
     }
 
-    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, options);
+    const buildOptions = options?.appTags?.includes("offline") ? { ...options, offlineTools: true } : options;
+    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, buildOptions);
     const requestMessages = toLlmRequestMessages(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };

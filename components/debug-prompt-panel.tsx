@@ -467,11 +467,12 @@ export function DebugPromptPanel() {
                     await previewGroupPromptRequestSnapshot(activeChatSession, offlineHistory, {
                         appTags: ["group_chat", "offline"],
                         excludeOfflineSessionId: activeChatSession.id,
-                        disableTools: true,
+                        offlineTools: true,
                     });
                 } else {
                     await previewPromptRequestSnapshot(activeChatSession, offlineHistory, {
                         appTags: ["chat", "offline"],
+                        offlineTools: true,
                         excludeOfflineSessionId: activeChatSession.id,
                     });
                 }

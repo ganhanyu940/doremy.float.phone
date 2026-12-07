@@ -18,6 +18,7 @@ import {
     buildMusicCloudMacro,
     buildChatBilingualInstruction,
     buildOfflineBilingualInstruction,
+    type OfflineChatCompletionResult,
     previewMessagesForApi,
     applyVisionImagePromptLimit,
     resolveCompressedImageDataUrl,
@@ -33,6 +34,9 @@ import {
     publishDebugPromptSnapshot,
     touchNativeExpandedToolSource,
     appendEmptyGenerateGuardMessage,
+    appendOfflineToolInstructions,
+    runOfflineToolCompletion,
+    type OfflineChatRunOptions,
     applyCustomPromptProfileToPreset,
     stripOnlineThinkingTag,
     stripPresetTexts,
@@ -78,7 +82,7 @@ import { formatToolsForPrompt, formatGroupToolsForPrompt, formatToolSchema } fro
 import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults, type ToolCall } from "./tool-executor";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { buildGroupRosterMacro } from "./group-admin";
-import { parseOfflineResponse, extractThinkingTag, type ParsedOfflineResponse } from "./chat-offline-storage";
+import { parseOfflineResponse, extractThinkingTag } from "./chat-offline-storage";
 import { buildOfflineLockPromptHint, consumeOfflineLockDirectives } from "./device-lock";
 import { buildInteractionContext } from "./perception/interaction-context";
 import { buildProviderRequest, nativeToolProtocolForConfig, toLlmRequestMessages, type LlmRequestMessage, type LlmToolCall } from "./llm-provider-adapter";
@@ -287,6 +291,7 @@ export type GroupChatPromptBuildOptions = {
     appTags?: string[];
     excludeOfflineSessionId?: string;
     disableTools?: boolean;
+    offlineTools?: boolean;
     promptProfile?: CustomAppPromptProfile | null;
     apiConfigId?: string;
 };
@@ -387,7 +392,7 @@ async function buildGroupChatPromptMessages(
     );
     const groupPromptTimestampOptions = getPromptTimestampOptionsForTimeContext(groupTimeContext);
 
-    const enabledTools = options?.disableTools ? [] : getEnabledTools("group_chat");
+    const enabledTools = options?.disableTools || (isOfflineMode && !options?.offlineTools) ? [] : getEnabledTools("group_chat");
     const usesNativeActions = Boolean(nativeToolProtocolForConfig(config) && enabledTools.length > 0);
     const annotatedHistory = annotateGroupHistory(history, participantIds, userName);
     const {
@@ -511,6 +516,9 @@ async function buildGroupChatPromptMessages(
     if (activeAppTags.includes("group_chat")) {
         const interaction = buildInteractionContext({ chatSession: session });
         if (interaction) llmMessages.push({ role: "system", content: interaction });
+    }
+    if (isOfflineMode && enabledTools.length > 0) {
+        appendOfflineToolInstructions(llmMessages, usesNativeActions ? "" : groupToolsPrompt);
     }
     if (activeAppTags.includes("offline")) {
         const offlineLockHint = buildOfflineLockPromptHint();
@@ -1135,57 +1143,45 @@ export async function generateGroupRawCompletion(
     };
 }
 
-export type GroupOfflineChatCompletionResult = ParsedOfflineResponse & {
-    /** 模型思维链（reasoning）内容，供线下记录展示 */
-    reasoning?: string;
-    model: string;
-    presetName: string;
-};
+export type GroupOfflineChatCompletionResult = OfflineChatCompletionResult;
 
 export async function generateGroupOfflineChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
-    options?: { signal?: AbortSignal; onStreamDelta?: (delta: string) => void },
+    options?: OfflineChatRunOptions,
 ): Promise<GroupOfflineChatCompletionResult> {
-    const { llmMessages, config, preset, regexes } = await buildGroupChatPromptMessages(
+    const { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(
         session,
         history,
         {
             appTags: ["group_chat", "offline"],
             excludeOfflineSessionId: session.id,
-            disableTools: true,
+            offlineTools: options?.offlineTools,
         },
     );
     await requireOfflineVisionAttachment(history, llmMessages, config);
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
     const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
     const offlineTagEnabled = preset?.offline_thinking_enabled === true;
-    let reasoning = "";
-    const meta = { characterName: `群聊:${session.groupName || "群聊"}` };
-    const requestOptions = {
-        appId: "group_chat",
-        appTags: ["group_chat", "offline"],
-        debugSessionId: session.id,
-        signal: options?.signal,
-        onReasoning: (t: string) => { reasoning = t; },
-    };
-    let rawOutput: string;
-    if (isSessionStreamingEnabled(session, false) && options?.onStreamDelta) {
-        const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
-            appId: "group_chat",
-            appTags: ["group_chat", "offline"],
-            debugSessionId: session.id,
-            signal: options?.signal,
-        }, {
-            onDelta: (text) => options.onStreamDelta?.(text),
-            onReasoningDelta: (t) => { reasoning += t; },
-        });
-        rawOutput = streamResult.content;
-    } else {
-        rawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, requestOptions);
-    }
-    // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入记录/提示词
-    rawOutput = stripPresetTexts(rawOutput, preset);
+    const meta = { characterName: `群聊:${session.groupName || "群聊"}`, userName };
+    const toolTurn = await runOfflineToolCompletion({
+        session, llmMessages, config, preset, regexes, meta, appId: "group_chat", appTags,
+        enabledTools: options?.offlineTools ? enabledTools : [],
+        nativeBuildOptions: {
+            actorNames: memberNames,
+            characterName: `群聊:${session.groupName || "群聊"}`,
+            userName,
+        },
+        resolveActor: (actorName) => {
+            const name = actorName?.trim();
+            const characterId = name ? nameToId.get(name) : undefined;
+            return characterId ? { characterId, actorName: name! }
+                : { error: name ? `群聊成员「${name}」不存在，请从当前群成员中选择。` : "群聊动作必须标注执行角色，请使用当前群成员名。" };
+        },
+        options,
+    });
+    let { rawOutput, reasoning } = toolTurn;
+    throwIfAborted(options?.signal);
     rawOutput = consumeOfflineLockDirectives(rawOutput, {
         characterId: session.participantIds?.[0],
         characterName: session.groupName || "群聊",
@@ -1243,6 +1239,7 @@ export async function generateGroupOfflineChatCompletion(
         model: config.defaultModel,
         presetName: preset?.name || "默认预设",
         reasoning: reasoning || undefined,
+        toolOnly: toolTurn.toolOnly,
     };
 }
 
